@@ -15,6 +15,7 @@ import typing
 import uuid
 import warnings
 
+import jinja2
 import pydantic
 from beancount_black.formatter import parse_date
 from beanhub_extract.data_types import Transaction
@@ -148,16 +149,12 @@ class RenderedInputConfig:
     values: dict | None = None
 
 
-def extend_txn_match_rule(
-    field_types: dict[str, typing.Type],
+@functools.lru_cache(maxsize=None)
+def _extend_txn_match_rule_cached(
+    field_types: tuple[tuple[str, typing.Type], ...],
 ) -> typing.Type[SimpleTxnMatchRule]:
-    """Extend SimpleTxnMatchRule model with extra_attrs fields
-
-    :param field_types: mapping from key to value type
-    :return: Extended SimpleTxnMatchRule
-    """
     extra_fields = {}
-    for key, field_type in field_types.items():
+    for key, field_type in field_types:
         if field_type is not str:
             # we only support StrMatch for all the fields right now.
             # in the future, we may want to support number or matching rules with other types
@@ -170,6 +167,17 @@ def extend_txn_match_rule(
         **extra_fields,
         __base__=SimpleTxnMatchRule,
     )
+
+
+def extend_txn_match_rule(
+    field_types: dict[str, typing.Type],
+) -> typing.Type[SimpleTxnMatchRule]:
+    """Extend SimpleTxnMatchRule model with extra_attrs fields
+
+    :param field_types: mapping from key to value type
+    :return: Extended SimpleTxnMatchRule
+    """
+    return _extend_txn_match_rule_cached(tuple(sorted(field_types.items())))
 
 
 def walk_dir_files(
@@ -241,10 +249,14 @@ def match_transaction(
         return getattr(txn, key, None)
 
     match_vars = {}
-    for key, pattern in rule.model_dump().items():
+    keys = rule.model_fields_set
+    if rule.model_extra:
+        keys = keys | rule.model_extra.keys()
+    for key in keys:
+        pattern = getattr(rule, key)
         if pattern is None:
             continue
-        matched, named_group = match_str(getattr(rule, key), get_value(key))
+        matched, named_group = match_str(pattern, get_value(key))
         if not matched:
             return False, {}
         match_vars |= named_group
@@ -257,21 +269,32 @@ def match_transaction_with_vars(
     common_condition: SimpleTxnMatchRule | None = None,
     extra_attrs: dict | None = None,
 ) -> typing.Tuple[TxnMatchVars | None, dict]:
+    common_named_group = {}
+    if common_condition is not None:
+        common_match, common_named_group = match_transaction(
+            txn, common_condition, extra_attrs=extra_attrs
+        )
+        if not common_match:
+            return None, {}
     for rule in rules:
-        common_match = True
-        named_group = {}
-        if common_condition is not None:
-            common_match, common_named_group = match_transaction(
-                txn, common_condition, extra_attrs=extra_attrs
-            )
-            if common_match:
-                named_group |= common_named_group
         cond_match, cond_named_group = match_transaction(
             txn, rule.cond, extra_attrs=extra_attrs
         )
-        if common_match and cond_match:
-            return rule, named_group | cond_named_group
+        if cond_match:
+            return rule, common_named_group | cond_named_group
     return None, {}
+
+
+def _get_template(
+    template_env: SandboxedEnvironment,
+    source: str,
+    template_cache: dict[str, jinja2.Template],
+) -> jinja2.Template:
+    template = template_cache.get(source)
+    if template is None:
+        template = template_env.from_string(source)
+        template_cache[source] = template
+    return template
 
 
 def first_non_none(*values):
@@ -287,10 +310,14 @@ def process_transaction(
     default_import_id: str | None = None,
     input_vars: dict | None = None,
     extra_attrs: dict | None = None,
+    rules_extended: bool = False,
+    template_cache: dict[str, jinja2.Template] | None = None,
 ) -> typing.Generator[
     GeneratedTransaction | DeletedTransaction, None, UnprocessedTransaction | None
 ]:
     logger = logging.getLogger(__name__)
+    if template_cache is None:
+        template_cache = {}
     txn_ctx = dataclasses.asdict(txn)
     if omit_token is None:
         omit_token = uuid.uuid4().hex
@@ -321,7 +348,9 @@ def process_transaction(
             template_ctx |= input_vars
         if matched_vars is not None:
             template_ctx |= matched_vars
-        result_value = template_env.from_string(value).render(**template_ctx)
+        result_value = _get_template(template_env, value, template_cache).render(
+            **template_ctx
+        )
         if omit_token is not None and result_value == omit_token:
             return None
         return result_value
@@ -340,9 +369,10 @@ def process_transaction(
         )
 
     for import_rule in import_rules:
-        import_rule = extend_import_match_rules(
-            extra_attrs=extra_attrs, import_rule=import_rule
-        )
+        if not rules_extended:
+            import_rule = extend_import_match_rules(
+                extra_attrs=extra_attrs, import_rule=import_rule
+            )
         matched_vars = None
         if isinstance(import_rule.match, list):
             matched, name_group = match_transaction_with_vars(
@@ -354,7 +384,9 @@ def process_transaction(
             if matched is None:
                 continue
             matched_vars = {
-                key: template_env.from_string(value).render(**(txn_ctx | name_group))
+                key: _get_template(template_env, value, template_cache).render(
+                    **(txn_ctx | name_group)
+                )
                 if isinstance(value, str)
                 else value
                 for key, value in (matched.vars or {}).items()
@@ -708,6 +740,7 @@ def process_import_file(import_file: ImportFile) -> list[ImportProcessResult]:
     template_env = make_environment()
     if import_file.context is not None:
         template_env.globals.update(import_file.context)
+    template_cache: dict[str, jinja2.Template] = {}
 
     input_config = import_file.rendered_input_config.input_config
     rel_filepath = import_file.filepath.relative_to(import_file.input_dir)
@@ -718,6 +751,7 @@ def process_import_file(import_file: ImportFile) -> list[ImportProcessResult]:
     )
     logger.debug("Processing file %s with extractor %s", rel_filepath, extractor_name)
     results: list[ImportProcessResult] = []
+    extended_import_rules: list[ImportRule] | None = None
     with import_file.filepath.open("rt") as fo:
         extractor = extractor_cls(fo)
         for transaction in extractor():
@@ -735,15 +769,25 @@ def process_import_file(import_file: ImportFile) -> list[ImportProcessResult]:
                         break
                 if not keep:
                     continue
+            if extended_import_rules is None:
+                extended_import_rules = [
+                    extend_import_match_rules(
+                        extra_attrs=input_config.extra_attrs,
+                        import_rule=import_rule,
+                    )
+                    for import_rule in import_file.import_rules
+                ]
             txn_generator = process_transaction(
                 template_env=template_env,
                 input_config=input_config.config,
-                import_rules=list(import_file.import_rules),
+                import_rules=extended_import_rules,
                 omit_token=import_file.omit_token,
                 default_import_id=getattr(extractor, "DEFAULT_IMPORT_ID", None),
                 txn=txn,
                 input_vars=import_file.rendered_input_config.values,
                 extra_attrs=input_config.extra_attrs,
+                rules_extended=True,
+                template_cache=template_cache,
             )
             results.extend(_collect_process_transaction_results(txn_generator))
     return results
@@ -824,20 +868,30 @@ def extend_import_match_rules(
 ) -> ImportRule:
     if extra_attrs is None:
         return import_rule
-    import_rule = copy.deepcopy(import_rule)
     ExtendedSimpleTxnMatchRule = extend_txn_match_rule(
         {key: type(value) for key, value in extra_attrs.items()}
     )
+    updates: dict[str, typing.Any] = {}
+    if import_rule.common_cond is not None:
+        updates["common_cond"] = ExtendedSimpleTxnMatchRule.model_validate(
+            import_rule.common_cond.model_dump(exclude_unset=True)
+        )
     if isinstance(import_rule.match, list):
-        for match_rule in import_rule.match:
-            match_rule.cond = ExtendedSimpleTxnMatchRule.model_validate(
-                match_rule.cond.model_dump(exclude_unset=True)
+        updates["match"] = [
+            match_rule.model_copy(
+                update={
+                    "cond": ExtendedSimpleTxnMatchRule.model_validate(
+                        match_rule.cond.model_dump(exclude_unset=True)
+                    )
+                }
             )
+            for match_rule in import_rule.match
+        ]
     else:
-        import_rule.match = ExtendedSimpleTxnMatchRule.model_validate(
+        updates["match"] = ExtendedSimpleTxnMatchRule.model_validate(
             import_rule.match.model_dump(exclude_unset=True)
         )
-    return import_rule
+    return import_rule.model_copy(update=updates)
 
 
 def process_imports(
