@@ -17,6 +17,7 @@ from beanhub_import.data_types import SimpleTxnMatchRule
 from beanhub_import.data_types import StrExactMatch
 from beanhub_import.data_types import StrRegexMatch
 from beanhub_import.data_types import TransactionTemplate
+from beanhub_import.data_types import TxnMatchVars
 
 MERCURY_CSV_HEADER = (
     "Date (UTC),Description,Amount,Status,Source Account,Bank Description,"
@@ -300,6 +301,114 @@ def make_large_import_doc() -> ImportDoc:
     )
 
 
+def make_large_import_doc_with_extra_attrs(
+    num_vars_rules: int = 30,
+    conds_per_rule: int = 5,
+) -> ImportDoc:
+    imports: list[ImportRule] = []
+    for rule_idx in range(num_vars_rules):
+        bank = BENCHMARK_BANKS[rule_idx % len(BENCHMARK_BANKS)]
+        imports.append(
+            ImportRule(
+                name=f"vars-rule-{rule_idx}",
+                common_cond=SimpleTxnMatchRule(
+                    account_type=(
+                        "checking" if bank.dirname == "mercury" else "credit_card"
+                    ),
+                ),
+                match=[
+                    TxnMatchVars(
+                        cond=SimpleTxnMatchRule(
+                            institution=dict(equals=bank.dirname),
+                            desc=rf"^NOMATCH_{rule_idx}_{cond_idx}_.*",
+                        ),
+                        vars={"expense_account": f"Expenses:Category{rule_idx}"},
+                    )
+                    for cond_idx in range(conds_per_rule)
+                ],
+                actions=[
+                    ActionAddTxn(
+                        file=bank.output_file,
+                        txn=TransactionTemplate(
+                            narration="{{ desc }}",
+                            postings=[
+                                PostingTemplate(
+                                    account=bank.asset_account,
+                                    amount=AmountTemplate(
+                                        number="{{ amount }}",
+                                        currency="{{ currency | default('USD', true) }}",
+                                    ),
+                                ),
+                                PostingTemplate(
+                                    account="{{ expense_account }}",
+                                    amount=AmountTemplate(
+                                        number="{{ -amount }}",
+                                        currency="{{ currency | default('USD', true) }}",
+                                    ),
+                                ),
+                            ],
+                        ),
+                    )
+                ],
+            )
+        )
+
+    for bank in BENCHMARK_BANKS:
+        imports.append(
+            ImportRule(
+                name=f"fallback-{bank.dirname}",
+                match=SimpleTxnMatchRule(
+                    institution=dict(equals=bank.dirname),
+                ),
+                actions=[
+                    ActionAddTxn(
+                        file=bank.output_file,
+                        txn=TransactionTemplate(
+                            narration="{{ desc }}",
+                            postings=[
+                                PostingTemplate(
+                                    account=bank.asset_account,
+                                    amount=AmountTemplate(
+                                        number="{{ amount }}",
+                                        currency="{{ currency | default('USD', true) }}",
+                                    ),
+                                ),
+                                PostingTemplate(
+                                    account="Expenses:Uncategorized",
+                                    amount=AmountTemplate(
+                                        number="{{ -amount }}",
+                                        currency="{{ currency | default('USD', true) }}",
+                                    ),
+                                ),
+                            ],
+                        ),
+                    )
+                ],
+            )
+        )
+
+    return ImportDoc(
+        inputs=[
+            InputConfig(
+                match=StrRegexMatch(regex=rf".*{bank.dirname}/.*\.csv$"),
+                config=InputConfigDetails(
+                    extractor=bank.extractor,
+                    default_file=bank.output_file,
+                ),
+                extra_attrs={
+                    "institution": bank.dirname,
+                    "account_type": (
+                        "checking" if bank.dirname == "mercury" else "credit_card"
+                    ),
+                    "source_label": "{{ extractor }}:{{ file }}",
+                },
+            )
+            for bank in BENCHMARK_BANKS
+        ],
+        imports=imports,
+    )
+
+
 @pytest.fixture(scope="session")
 def benchmark_num_txns() -> int:
     return BENCHMARK_NUM_TXNS
@@ -335,3 +444,8 @@ def large_import_dir(benchmark_dataset: BenchmarkDataset) -> pathlib.Path:
 @pytest.fixture(scope="session")
 def large_import_doc() -> ImportDoc:
     return make_large_import_doc()
+
+
+@pytest.fixture(scope="session")
+def large_import_doc_with_extra_attrs() -> ImportDoc:
+    return make_large_import_doc_with_extra_attrs()
