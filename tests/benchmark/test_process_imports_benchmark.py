@@ -3,6 +3,7 @@ import pathlib
 import pytest
 from pytest_benchmark.fixture import BenchmarkFixture
 
+from beanhub_import.data_types import GeneratedTransaction
 from beanhub_import.data_types import ImportDoc
 from beanhub_import.processor import ImportProcessResult
 from beanhub_import.processor import process_imports
@@ -44,3 +45,13 @@ def test_process_imports_extra_attrs_vars_cond(
 
     results = benchmark.pedantic(run_import, rounds=1, iterations=1)
     assert len(results) == benchmark_num_txns
+    assert all(isinstance(r, GeneratedTransaction) for r in results)
+    vars_rule_count = sum(
+        1 for r in results if r.postings[1].account.startswith("Expenses:Category")
+    )
+    fallback_count = sum(
+        1 for r in results if r.postings[1].account == "Expenses:Uncategorized"
+    )
+    assert vars_rule_count > 0
+    assert fallback_count > 0
+    assert vars_rule_count + fallback_count == benchmark_num_txns

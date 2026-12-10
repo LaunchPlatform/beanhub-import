@@ -306,26 +306,43 @@ def make_large_import_doc_with_extra_attrs(
     conds_per_rule: int = 5,
 ) -> ImportDoc:
     imports: list[ImportRule] = []
+    num_banks = len(BENCHMARK_BANKS)
+    first_match_tier_start = max(0, num_vars_rules - 2 * num_banks)
+    second_match_tier_start = max(0, num_vars_rules - num_banks)
     for rule_idx in range(num_vars_rules):
-        bank = BENCHMARK_BANKS[rule_idx % len(BENCHMARK_BANKS)]
+        bank = BENCHMARK_BANKS[rule_idx % num_banks]
+        match_rules: list[TxnMatchVars] = []
+        for cond_idx in range(conds_per_rule):
+            is_last_cond = cond_idx == conds_per_rule - 1
+            if is_last_cond and rule_idx >= second_match_tier_start:
+                desc_pattern = r"^Vendor (?P<vendor_num>\d*3)(?:\s|$)"
+                expense_account = f"Expenses:Category{rule_idx}:{{{{ currency | default('USD', true) }}}}"
+            elif is_last_cond and rule_idx >= first_match_tier_start:
+                desc_pattern = r"^Vendor (?P<vendor_num>\d*[05])(?:\s|$)"
+                expense_account = f"Expenses:Category{rule_idx}:{{{{ currency | default('USD', true) }}}}"
+            else:
+                desc_pattern = rf"^NOMATCH_{rule_idx}_{cond_idx}_.*"
+                expense_account = f"Expenses:Category{rule_idx}"
+            match_rules.append(
+                TxnMatchVars(
+                    cond=SimpleTxnMatchRule(
+                        institution=dict(equals=bank.dirname),
+                        desc=desc_pattern,
+                    ),
+                    vars={"expense_account": expense_account},
+                )
+            )
         imports.append(
             ImportRule(
                 name=f"vars-rule-{rule_idx}",
                 common_cond=SimpleTxnMatchRule(
-                    account_type=(
-                        "checking" if bank.dirname == "mercury" else "credit_card"
+                    account_type=dict(
+                        equals=(
+                            "checking" if bank.dirname == "mercury" else "credit_card"
+                        )
                     ),
                 ),
-                match=[
-                    TxnMatchVars(
-                        cond=SimpleTxnMatchRule(
-                            institution=dict(equals=bank.dirname),
-                            desc=rf"^NOMATCH_{rule_idx}_{cond_idx}_.*",
-                        ),
-                        vars={"expense_account": f"Expenses:Category{rule_idx}"},
-                    )
-                    for cond_idx in range(conds_per_rule)
-                ],
+                match=match_rules,
                 actions=[
                     ActionAddTxn(
                         file=bank.output_file,
