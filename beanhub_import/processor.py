@@ -6,6 +6,7 @@ import decimal
 import functools
 import importlib
 import inspect
+import itertools
 import logging
 import operator
 import os
@@ -149,19 +150,14 @@ class RenderedInputConfig:
     values: dict | None = None
 
 
-@functools.lru_cache(maxsize=None)
+@functools.lru_cache(maxsize=256)
 def _extend_txn_match_rule_cached(
-    field_types: tuple[tuple[str, typing.Type], ...],
+    field_names: tuple[str, ...],
 ) -> typing.Type[SimpleTxnMatchRule]:
-    extra_fields = {}
-    for key, field_type in field_types:
-        if field_type is not str:
-            # we only support StrMatch for all the fields right now.
-            # in the future, we may want to support number or matching rules with other types
-            raise ValueError(
-                f"Extra field {key} has value type {type(field_type)} is not currently supported for matching"
-            )
-        extra_fields[key] = typing.Annotated[StrMatch, pydantic.Field(None)]
+    extra_fields = {
+        key: typing.Annotated[StrMatch | None, pydantic.Field(None)]
+        for key in field_names
+    }
     return pydantic.create_model(
         "ExtendedSimpleTxnMatchRule",
         **extra_fields,
@@ -177,7 +173,14 @@ def extend_txn_match_rule(
     :param field_types: mapping from key to value type
     :return: Extended SimpleTxnMatchRule
     """
-    return _extend_txn_match_rule_cached(tuple(sorted(field_types.items())))
+    for key, field_type in field_types.items():
+        if field_type is not str:
+            # we only support StrMatch for all the fields right now.
+            # in the future, we may want to support number or matching rules with other types
+            raise ValueError(
+                f"Extra field {key} has value type {field_type} is not currently supported for matching"
+            )
+    return _extend_txn_match_rule_cached(tuple(sorted(field_types)))
 
 
 def walk_dir_files(
@@ -249,11 +252,12 @@ def match_transaction(
         return getattr(txn, key, None)
 
     match_vars = {}
-    keys = rule.model_fields_set
-    if rule.model_extra:
-        keys = keys | rule.model_extra.keys()
-    for key in keys:
-        pattern = getattr(rule, key)
+    items = (
+        itertools.chain(rule.__dict__.items(), rule.model_extra.items())
+        if rule.model_extra
+        else rule.__dict__.items()
+    )
+    for key, pattern in items:
         if pattern is None:
             continue
         matched, named_group = match_str(pattern, get_value(key))
@@ -269,6 +273,8 @@ def match_transaction_with_vars(
     common_condition: SimpleTxnMatchRule | None = None,
     extra_attrs: dict | None = None,
 ) -> typing.Tuple[TxnMatchVars | None, dict]:
+    if not rules:
+        return None, {}
     common_named_group = {}
     if common_condition is not None:
         common_match, common_named_group = match_transaction(
@@ -291,7 +297,7 @@ def _get_template(
     template_cache: dict[str, jinja2.Template],
 ) -> jinja2.Template:
     template = template_cache.get(source)
-    if template is None:
+    if template is None or template.environment is not template_env:
         template = template_env.from_string(source)
         template_cache[source] = template
     return template
@@ -302,6 +308,32 @@ def first_non_none(*values):
 
 
 def process_transaction(
+    template_env: SandboxedEnvironment,
+    import_rules: list[ImportRule],
+    txn: Transaction,
+    input_config: InputConfigDetails | None,
+    omit_token: str | None = None,
+    default_import_id: str | None = None,
+    input_vars: dict | None = None,
+    extra_attrs: dict | None = None,
+) -> typing.Generator[
+    GeneratedTransaction | DeletedTransaction, None, UnprocessedTransaction | None
+]:
+    return (
+        yield from _process_transaction(
+            template_env=template_env,
+            import_rules=import_rules,
+            txn=txn,
+            input_config=input_config,
+            omit_token=omit_token,
+            default_import_id=default_import_id,
+            input_vars=input_vars,
+            extra_attrs=extra_attrs,
+        )
+    )
+
+
+def _process_transaction(
     template_env: SandboxedEnvironment,
     import_rules: list[ImportRule],
     txn: Transaction,
@@ -770,14 +802,17 @@ def process_import_file(import_file: ImportFile) -> list[ImportProcessResult]:
                 if not keep:
                     continue
             if extended_import_rules is None:
-                extended_import_rules = [
-                    extend_import_match_rules(
-                        extra_attrs=input_config.extra_attrs,
-                        import_rule=import_rule,
-                    )
-                    for import_rule in import_file.import_rules
-                ]
-            txn_generator = process_transaction(
+                if input_config.extra_attrs:
+                    extended_import_rules = [
+                        extend_import_match_rules(
+                            extra_attrs=input_config.extra_attrs,
+                            import_rule=import_rule,
+                        )
+                        for import_rule in import_file.import_rules
+                    ]
+                else:
+                    extended_import_rules = list(import_file.import_rules)
+            txn_generator = _process_transaction(
                 template_env=template_env,
                 input_config=input_config.config,
                 import_rules=extended_import_rules,
@@ -866,7 +901,13 @@ def collect_import_files(
 def extend_import_match_rules(
     extra_attrs: dict | None, import_rule: ImportRule
 ) -> ImportRule:
-    if extra_attrs is None:
+    """Return a shallow copy of ``import_rule`` with ``match`` and ``common_cond``
+    re-validated against ``SimpleTxnMatchRule`` extended with ``extra_attrs``.
+
+    ``actions`` and ``TxnMatchVars.vars`` references are shared with ``import_rule``.
+    When ``extra_attrs`` is ``None`` or empty, returns ``import_rule`` unchanged.
+    """
+    if not extra_attrs:
         return import_rule
     ExtendedSimpleTxnMatchRule = extend_txn_match_rule(
         {key: type(value) for key, value in extra_attrs.items()}

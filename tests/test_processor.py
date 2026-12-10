@@ -45,6 +45,7 @@ from beanhub_import.data_types import TransactionTemplate
 from beanhub_import.data_types import TxnMatchVars
 from beanhub_import.data_types import UnprocessedTransaction
 from beanhub_import.processor import _extend_txn_match_rule_cached
+from beanhub_import.processor import _get_template
 from beanhub_import.processor import eval_filter
 from beanhub_import.processor import expand_input_loops
 from beanhub_import.processor import extend_import_match_rules
@@ -2521,7 +2522,7 @@ def test_process_imports(
     assert list(process_imports(import_doc=doc, input_dir=folder_path)) == expected
 
 
-def test_extend_import_match_rules_with_common_cond_and_immutability(
+def test_extend_import_match_rules_with_common_cond_shallow_copy(
     template_env: SandboxedEnvironment,
 ):
     original_rule = ImportRule(
@@ -2558,11 +2559,14 @@ def test_extend_import_match_rules_with_common_cond_and_immutability(
         import_rule=original_rule,
     )
 
-    # Caller's original rule and nested models must stay untouched
+    # Caller's original rule's match and common_cond models stay untouched,
+    # while actions and vars are shallow-copied (shared references).
     assert original_rule.common_cond.account_type == {"equals": "credit_card"}
     assert original_rule.match[0].cond.institution == {"equals": "chase"}
     assert extended.common_cond.account_type == StrExactMatch(equals="credit_card")
     assert extended.match[0].cond.institution == StrExactMatch(equals="chase")
+    assert extended.actions is original_rule.actions
+    assert extended.match[0].vars is original_rule.match[0].vars
 
     txn = Transaction(
         extractor="chase_credit_card",
@@ -2729,3 +2733,353 @@ def test_match_transaction_with_vars_short_circuits_common_condition(mocker):
     assert matched is None
     assert named_groups == {}
     assert spy.call_count == 1
+
+
+def test_match_transaction_deterministic_capture_group_and_short_circuit_order():
+    txn = Transaction(
+        extractor="mercury",
+        file="mercury.csv",
+        lineno=1,
+        date=datetime.date(2024, 1, 1),
+        payee="PAYEE_VAL",
+        desc="DESC_VAL",
+        amount=decimal.Decimal("-10.00"),
+        currency="USD",
+    )
+    # In SimpleTxnMatchRule, desc is declared before payee, so payee must always win
+    overlap_rule = SimpleTxnMatchRule(payee=r"(?P<val>.+)", desc=r"(?P<val>.+)")
+    matched, named_groups = match_transaction(txn=txn, rule=overlap_rule)
+    assert matched is True
+    assert named_groups == {"val": "PAYEE_VAL"}
+
+    # extractor is declared first and must short-circuit before date (non-str on Transaction)
+    date_rule = SimpleTxnMatchRule(extractor="chase_credit_card", date="2024-.*")
+    assert match_transaction(txn=txn, rule=date_rule) == (False, {})
+
+    # extractor must also short-circuit before unextended model_extra fields
+    extra_rule = SimpleTxnMatchRule(
+        extractor="chase_credit_card", lineno={"equals": "1"}
+    )
+    assert match_transaction(txn=txn, rule=extra_rule) == (False, {})
+
+
+def test_match_transaction_subclass_defaults_model_construct_and_attr_shadowing():
+    txn = Transaction(
+        extractor="mercury",
+        file="mercury.csv",
+        lineno=1,
+        date=datetime.date(2024, 1, 1),
+        desc="Test",
+        amount=decimal.Decimal("-10.00"),
+        currency="USD",
+    )
+
+    class SubRule(SimpleTxnMatchRule):
+        extractor: str | None = "NO_MATCH"
+
+    assert match_transaction(txn=txn, rule=SubRule()) == (False, {})
+
+    constructed = SimpleTxnMatchRule.model_construct(
+        _fields_set=set(), extractor="NO_MATCH"
+    )
+    assert match_transaction(txn=txn, rule=constructed) == (False, {})
+
+    # Field name colliding with a BaseModel property must not be shadowed by getattr
+    _extend_txn_match_rule_cached.cache_clear()
+    with pytest.warns(UserWarning, match="shadows an attribute"):
+        ExtendedRule = extend_txn_match_rule({"model_extra": str})
+    shadow_rule = ExtendedRule.model_validate({"model_extra": {"equals": "expected"}})
+    assert match_transaction(
+        txn=txn, rule=shadow_rule, extra_attrs={"model_extra": "expected"}
+    ) == (True, {})
+    assert match_transaction(
+        txn=txn, rule=shadow_rule, extra_attrs={"model_extra": "other"}
+    ) == (False, {})
+
+
+def test_extend_import_match_rules_explicit_none_fields():
+    txn = Transaction(
+        extractor="chase_credit_card",
+        file="chase.csv",
+        lineno=1,
+        date=datetime.date(2024, 4, 1),
+        desc="Coffee Shop",
+        payee="Coffee Shop",
+        amount=decimal.Decimal("-5.00"),
+        currency="USD",
+    )
+    action = ActionAddTxn(
+        file="out.bean",
+        txn=TransactionTemplate(
+            narration="{{ desc }}",
+            postings=[PostingTemplate(account="Expenses:Coffee")],
+        ),
+    )
+
+    # Explicit None on extra_attrs fields in common_cond and match (list[TxnMatchVars])
+    vars_rule = ImportRule(
+        name="nullable-extra-vars",
+        common_cond=SimpleTxnMatchRule(account_type=None),
+        match=[
+            TxnMatchVars(
+                cond=SimpleTxnMatchRule(institution=None, desc=r"^Coffee.*"),
+                vars={"expense": "Expenses:Coffee"},
+            )
+        ],
+        actions=[action],
+    )
+    extended_vars = extend_import_match_rules(
+        extra_attrs={"account_type": "credit_card", "institution": "chase"},
+        import_rule=vars_rule,
+    )
+    assert extended_vars.common_cond.account_type is None
+    assert extended_vars.match[0].cond.institution is None
+    matched, _ = match_transaction_with_vars(
+        txn=txn,
+        rules=extended_vars.match,
+        common_condition=extended_vars.common_cond,
+        extra_attrs={"account_type": "credit_card", "institution": "chase"},
+    )
+    assert matched is not None
+
+    # Explicit None on single match rule and overriding a built-in nullable field (payee)
+    single_rule = ImportRule(
+        name="nullable-builtin-override",
+        match=SimpleTxnMatchRule(payee=None, institution=None, desc=r"^Coffee.*"),
+        actions=[action],
+    )
+    extended_single = extend_import_match_rules(
+        extra_attrs={"payee": "Override", "institution": "chase"},
+        import_rule=single_rule,
+    )
+    assert extended_single.match.payee is None
+    assert extended_single.match.institution is None
+    assert match_transaction(
+        txn=txn,
+        rule=extended_single.match,
+        extra_attrs={"payee": "Override", "institution": "chase"},
+    ) == (True, {})
+
+
+def test_extend_txn_match_rule_validation_and_bounded_cache():
+    with pytest.raises(
+        ValueError,
+        match=r"Extra field count has value type <class 'int'> is not currently supported for matching",
+    ):
+        extend_txn_match_rule({"count": int})
+
+    # Unhashable value must raise ValueError (validated before lru_cache lookup), not TypeError
+    with pytest.raises(
+        ValueError,
+        match=r"Extra field bad has value type \[\] is not currently supported for matching",
+    ):
+        extend_txn_match_rule({"bad": []})
+
+    assert _extend_txn_match_rule_cached.cache_info().maxsize == 256
+
+
+def test_process_imports_multi_file_reuses_model_and_skips_empty_extra_attrs(
+    tmp_path: pathlib.Path,
+    mocker,
+):
+    for subdir in ("chase", "none_extra", "empty_extra"):
+        (tmp_path / subdir).mkdir(parents=True)
+
+    header = "Transaction Date,Post Date,Description,Category,Type,Amount,Memo\n"
+    row = "04/03/2024,04/05/2024,Coffee Shop,Shopping,Sale,-10.00,\n"
+    for idx in range(3):
+        (tmp_path / "chase" / f"2024-0{idx + 1}.csv").write_text(
+            header + row * 2, encoding="utf-8"
+        )
+    (tmp_path / "none_extra" / "a.csv").write_text(header + row, encoding="utf-8")
+    (tmp_path / "empty_extra" / "b.csv").write_text(header + row, encoding="utf-8")
+
+    rule = ImportRule(
+        name="catch-all",
+        match=SimpleTxnMatchRule(desc=r"^Coffee.*"),
+        actions=[
+            ActionAddTxn(
+                file="out.bean",
+                txn=TransactionTemplate(
+                    narration="{{ desc }}",
+                    postings=[PostingTemplate(account="Expenses:Coffee")],
+                ),
+            )
+        ],
+    )
+
+    # Direct short-circuit on None and {}
+    assert extend_import_match_rules(extra_attrs=None, import_rule=rule) is rule
+    assert extend_import_match_rules(extra_attrs={}, import_rule=rule) is rule
+
+    # Multi-file with identical extra_attrs schema reuses the cached dynamic model
+    multi_doc = ImportDoc(
+        inputs=[
+            InputConfig(
+                match="chase/*.csv",
+                config=InputConfigDetails(
+                    extractor="chase_credit_card",
+                    default_file="out.bean",
+                ),
+                extra_attrs={"institution": "chase", "account_type": "credit_card"},
+            )
+        ],
+        imports=[rule],
+    )
+    _extend_txn_match_rule_cached.cache_clear()
+    create_model_spy = mocker.spy(pydantic, "create_model")
+    extend_rules_spy = mocker.spy(processor, "extend_import_match_rules")
+
+    multi_results = list(process_imports(import_doc=multi_doc, input_dir=tmp_path))
+    assert len(multi_results) == 6
+    assert create_model_spy.call_count == 1
+    assert extend_rules_spy.call_count == 3
+
+    # Files with extra_attrs=None or extra_attrs={} skip extend_import_match_rules completely
+    empty_doc = ImportDoc(
+        inputs=[
+            InputConfig(
+                match="none_extra/*.csv",
+                config=InputConfigDetails(
+                    extractor="chase_credit_card",
+                    default_file="out.bean",
+                ),
+                extra_attrs=None,
+            ),
+            InputConfig(
+                match="empty_extra/*.csv",
+                config=InputConfigDetails(
+                    extractor="chase_credit_card",
+                    default_file="out.bean",
+                ),
+                extra_attrs={},
+            ),
+        ],
+        imports=[rule],
+    )
+    extend_rules_spy.reset_mock()
+    empty_results = list(process_imports(import_doc=empty_doc, input_dir=tmp_path))
+    assert len(empty_results) == 2
+    assert extend_rules_spy.call_count == 0
+
+
+def test_process_imports_caches_jinja_templates_and_get_template_env_guard(
+    tmp_path: pathlib.Path,
+    mocker,
+):
+    csv_dir = tmp_path / "chase"
+    csv_dir.mkdir(parents=True)
+    num_rows = 20
+    header = "Transaction Date,Post Date,Description,Category,Type,Amount,Memo\n"
+    rows = "".join(
+        f"04/03/2024,04/05/2024,Coffee Shop {idx},Shopping,Sale,-{idx + 1}.00,\n"
+        for idx in range(num_rows)
+    )
+    (csv_dir / "2024.csv").write_text(header + rows, encoding="utf-8")
+
+    doc = ImportDoc(
+        inputs=[
+            InputConfig(
+                match="chase/*.csv",
+                config=InputConfigDetails(
+                    extractor="chase_credit_card",
+                    default_file="out.bean",
+                ),
+            )
+        ],
+        imports=[
+            ImportRule(
+                name="coffee-vars",
+                match=[
+                    TxnMatchVars(
+                        cond=SimpleTxnMatchRule(desc=r"^Coffee Shop (?P<num>\d+)$"),
+                        vars={
+                            "expense_account": "Expenses:Coffee:{{ currency | default('USD', true) }}"
+                        },
+                    )
+                ],
+                actions=[
+                    ActionAddTxn(
+                        file="out.bean",
+                        txn=TransactionTemplate(
+                            narration="{{ desc }}",
+                            postings=[
+                                PostingTemplate(
+                                    account="{{ expense_account }}",
+                                    amount=AmountTemplate(
+                                        number="{{ amount }}",
+                                        currency="{{ currency | default('USD', true) }}",
+                                    ),
+                                )
+                            ],
+                        ),
+                    )
+                ],
+            )
+        ],
+    )
+
+    from_string_calls: list[str] = []
+    real_make_env = processor.make_environment
+
+    def make_spied_env():
+        env = real_make_env()
+        orig_from_string = env.from_string
+
+        def tracked_from_string(source, *args, **kwargs):
+            from_string_calls.append(source)
+            return orig_from_string(source, *args, **kwargs)
+
+        mocker.patch.object(env, "from_string", side_effect=tracked_from_string)
+        return env
+
+    mocker.patch.object(processor, "make_environment", side_effect=make_spied_env)
+
+    results = list(process_imports(import_doc=doc, input_dir=tmp_path))
+    assert len(results) == num_rows
+    assert all(r.postings[0].account == "Expenses:Coffee:USD" for r in results)
+    # Every template string (including matched.vars) is compiled only once across all 20 txns
+    assert len(from_string_calls) == len(set(from_string_calls))
+    assert "Expenses:Coffee:{{ currency | default('USD', true) }}" in from_string_calls
+
+    # _get_template must recompile when called with a different template_env
+    env1 = make_environment()
+    env1.globals["label"] = "env1"
+    env1.filters["tag"] = lambda s: f"one:{s}"
+
+    env2 = make_environment()
+    env2.globals["label"] = "env2"
+    env2.filters["tag"] = lambda s: f"two:{s}"
+
+    cache = {}
+    tpl1 = _get_template(env1, "{{ label | tag }}", cache)
+    assert tpl1.render() == "one:env1"
+    assert tpl1.environment is env1
+
+    tpl2 = _get_template(env2, "{{ label | tag }}", cache)
+    assert tpl2.render() == "two:env2"
+    assert tpl2.environment is env2
+    assert tpl2 is not tpl1
+
+
+def test_match_transaction_with_vars_empty_rules_skips_common_condition(mocker):
+    txn = Transaction(
+        extractor="chase_credit_card",
+        file="chase.csv",
+        lineno=1,
+        date=datetime.date(2024, 4, 1),
+        desc="Grocery Store",
+        amount=decimal.Decimal("-25.00"),
+        currency="USD",
+    )
+    common_cond = SimpleTxnMatchRule(extra_k={"equals": "mercury"})
+    spy = mocker.spy(processor, "match_transaction")
+
+    matched, named_groups = match_transaction_with_vars(
+        txn=txn,
+        rules=[],
+        common_condition=common_cond,
+    )
+    assert matched is None
+    assert named_groups == {}
+    assert spy.call_count == 0
