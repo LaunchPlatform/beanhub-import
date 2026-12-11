@@ -26,6 +26,12 @@ from .data_types import TransactionStatement
 from .data_types import TransactionUpdate
 
 
+def dump_string(value: str) -> str:
+    # Beancount strings are UTF-8 and don't support \u escapes, so keep
+    # non-ASCII characters (accents, emoji) as-is instead of JSON-escaping them.
+    return json.dumps(value, ensure_ascii=False)
+
+
 def parse_override_flags(value: str) -> frozenset[ImportOverrideFlag] | None:
     parts = value.split(",")
     try:
@@ -187,8 +193,8 @@ def txn_to_text(
     columns = [
         txn.date,
         txn.flag,
-        *((json.dumps(txn.payee),) if txn.payee is not None else ()),
-        json.dumps(txn.narration),
+        *((dump_string(txn.payee),) if txn.payee is not None else ()),
+        dump_string(txn.narration),
     ]
     if txn.tags is not None:
         columns.extend(map(lambda t: "#" + t, txn.tags))
@@ -207,14 +213,14 @@ def txn_to_text(
                 raise ValueError(
                     f"Metadata item name {item.name} is reserved for beanhub-import usage"
                 )
-            extra_metadata.append(f"  {item.name}: {json.dumps(item.value)}")
+            extra_metadata.append(f"  {item.name}: {dump_string(item.value)}")
 
     return "\n".join(
         [
             line,
-            f"  {constants.IMPORT_ID_KEY}: {json.dumps(txn.id)}",
+            f"  {constants.IMPORT_ID_KEY}: {dump_string(txn.id)}",
             *(
-                (f"  {constants.IMPORT_SRC_KEY}: {json.dumps(import_src)}",)
+                (f"  {constants.IMPORT_SRC_KEY}: {dump_string(import_src)}",)
                 if import_src is not None
                 else ()
             ),
@@ -270,11 +276,11 @@ def gen_txn_statement(txn_statement: TransactionStatement) -> Tree:
                         [
                             Token("DATE", str(txn_statement.date)),
                             Token("FLAG", txn_statement.flag),
-                            Token("ESCAPED_STRING", json.dumps(txn_statement.payee))
+                            Token("ESCAPED_STRING", dump_string(txn_statement.payee))
                             if txn_statement.payee is not None
                             else None,
                             Token(
-                                "ESCAPED_STRING", json.dumps(txn_statement.narration)
+                                "ESCAPED_STRING", dump_string(txn_statement.narration)
                             ),
                             gen_annotations(
                                 hashtags=txn_statement.hashtags,
